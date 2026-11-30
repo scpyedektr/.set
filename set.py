@@ -1,16 +1,32 @@
 """
-.set dili çalıştırıcısı - gelişmiş sürüm
-Kullanım: python set.py dosya.set
+.set dili çalıştırıcısı - sürüm 3.0
+Uygulama oluşturma (create:app), tp tanımları ve get desteği.
+Kullanım: setrun dosya.set
 """
 import os
 import re
 import sys
+import json
 import time
+import shutil
 import operator
 import importlib.util
+import subprocess
+import urllib.parse
+import urllib.request
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "2.0"
+CACHE_DIR = os.path.join(BASE_DIR, "cache")
+APPS_DIR = os.path.join(BASE_DIR, "apps")
+VERSION = "3.0"
+
+APP_KEYS = {"app-on-name", "app-logo", "app-run", "app-place",
+            "app-version", "app-author", "app-desc"}
+
+TP_RE = re.compile(r"^([A-Za-z_]\w*)\s+tp\s*:\s*(.+?)\s*$")
+CREATE_APP_RE = re.compile(r"^create\s*:\s*app\s*$")
+PROP_RE = re.compile(r"^([A-Za-z][\w-]*)\s*:\s*(.*?)\s*$")
+GET_TEXT_RE = re.compile(r"^get\s+([A-Za-z_]\w*)\s+get$")
 
 
 # ================= HATALAR VE KONTROL SİNYALLERİ =================
@@ -51,6 +67,13 @@ _CMP = {"<": operator.lt, ">": operator.gt, "<=": operator.le, ">=": operator.ge
 def unescape(s):
     return (s.replace("\\n", "\n").replace("\\t", "\t")
              .replace('\\"', '"').replace("\\\\", "\\"))
+
+
+def unquote(s):
+    s = s.strip()
+    if len(s) >= 2 and s[0] == s[-1] == '"':
+        return s[1:-1]
+    return s
 
 
 def tokenize(text, lineno):
@@ -184,6 +207,15 @@ class ExprParser:
 
     def parse_primary(self):
         kind, value = self.peek()
+
+        # get ad get  ->  tp ile tanımlanan kaynağı indirir, yerel yolunu verir
+        if (kind == "id" and value == "get" and self.pos + 2 < len(self.tokens)
+                and self.tokens[self.pos + 1][0] == "id"
+                and self.tokens[self.pos + 2] == ("id", "get")):
+            name = self.tokens[self.pos + 1][1]
+            self.pos += 3
+            return ("getres", name)
+
         if kind in ("num", "str"):
             self.advance()
             return ("lit", value)
@@ -248,9 +280,46 @@ def expect_end(lines, idx, start, kw):
     return idx + 1
 
 
+def parse_value(raw):
+    """app ayarı değeri: get ad get, ya da düz metin."""
+    m = GET_TEXT_RE.match(raw.strip())
+    if m:
+        return ("getres", m.group(1))
+    return ("text", unquote(raw))
+
+
+def parse_app(lines, idx):
+    ln0 = lines[idx][0]
+    props = {}
+    j = idx + 1
+    while True:
+        if j >= len(lines):
+            raise SetError("'create:app' bloğu için 'end' eksik", ln0)
+        ln, toks = lines[j]
+        if toks == [("id", "end")]:
+            break
+        if toks[0][0] != "prop":
+            raise SetError("app ayarı bekleniyordu (ör: app-on-name:Adı)", ln)
+        key, value = toks[0][1], toks[1][1]
+        if key not in APP_KEYS:
+            raise SetError(f"bilinmeyen app ayarı: {key}", ln)
+        props[key] = parse_value(value)
+        j += 1
+    if "app-on-name" not in props:
+        raise SetError("create:app için app-on-name zorunlu", ln0)
+    return ("app", ln0, props), j + 1
+
+
 def parse_statement(lines, idx):
     ln, toks = lines[idx]
     kind, kw = toks[0]
+
+    if kind == "tp":
+        return ("tp", ln, kw, unquote(toks[1][1])), idx + 1
+
+    if kind == "appstart":
+        return parse_app(lines, idx)
+
     if kind != "id":
         raise SetError("komut bekleniyordu", ln)
     rest = toks[1:]
@@ -274,6 +343,9 @@ def parse_statement(lines, idx):
         if len(rest) != 1 or rest[0][0] not in ("id", "str"):
             raise SetError("kullanım: import kutuphane", ln)
         return ("import", ln, rest[0][1]), idx + 1
+
+    if kw == "get" and len(rest) == 2 and rest[0][0] == "id" and rest[1] == ("id", "get"):
+        return ("getstmt", ln, rest[0][1]), idx + 1
 
     if kw in ("if", "while"):
         cond = ExprParser(rest, ln).parse_single()
@@ -312,7 +384,6 @@ def parse_statement(lines, idx):
     if kw in KEYWORDS:
         raise SetError(f"'{kw}' burada kullanılamaz", ln)
 
-    # Fonksiyon çağrısı: isim(args) veya isim args
     if rest and rest[0] == ("op", "("):
         p = ExprParser(rest[1:], ln)
         args = p.parse_list(")")
@@ -391,6 +462,7 @@ class Interpreter:
         self.functions = {}
         self.libs = {}
         self.loaded = set()
+        self.tp = {}
         self.line = 0
         try:
             self.load_library("kutuphane", required=False)
@@ -416,6 +488,31 @@ class Interpreter:
             raise SetError(f"kütüphane yüklenemedi ({name}): {e}")
         self.libs.update(getattr(module, "KOMUTLAR", {}))
         self.loaded.add(name)
+
+    # ---- indirme / get ----
+    def download(self, url):
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        fname = os.path.basename(urllib.parse.urlparse(url).path) or "dosya"
+        dest = os.path.join(CACHE_DIR, fname)
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "set-dili"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                data = r.read()
+        except Exception as e:
+            raise SetError(f"indirilemedi ({url}): {e}")
+        with open(dest, "wb") as f:
+            f.write(data)
+        return dest
+
+    def fetch(self, name):
+        if name not in self.tp:
+            raise SetError(f"'{name}' için tp tanımlı değil")
+        src = self.tp[name]
+        if src.startswith(("http://", "https://")):
+            return self.download(src)
+        if os.path.exists(src):
+            return src
+        raise SetError(f"'{name}' yerel dosya bulunamadı: {src}")
 
     # ---- fonksiyon çağrısı ----
     def call(self, name, args):
@@ -455,6 +552,8 @@ class Interpreter:
             return not bool(self.eval(node[1]))
         if kind == "call":
             return self.call(node[1], [self.eval(a) for a in node[2]])
+        if kind == "getres":
+            return self.fetch(node[1])
         if kind == "bin":
             return self._binary(node)
         raise SetError("bilinmeyen ifade")
@@ -493,6 +592,98 @@ class Interpreter:
             return _num(a) % _num(b)
         raise SetError(f"bilinmeyen işlem: {op}")
 
+    # ---- uygulama oluşturma ----
+    def make_app(self, props):
+        def val(key, default=None):
+            if key not in props:
+                return default
+            node = props[key]
+            if node[0] == "getres":
+                return self.fetch(node[1])
+            return node[1]
+
+        name = val("app-on-name")
+        safe = re.sub(r'[\\/:*?"<>|]', "_", name).strip() or "app"
+        folder = os.path.join(APPS_DIR, safe)
+        os.makedirs(folder, exist_ok=True)
+
+        # logo (.ico): bilgisayardan ya da URL'den
+        ico = ""
+        logo = val("app-logo")
+        if logo:
+            if logo.startswith(("http://", "https://")):
+                logo = self.download(logo)
+            if not logo.lower().endswith(".ico"):
+                raise SetError("app-logo bir .ico dosyası olmalı")
+            if not os.path.isfile(logo):
+                raise SetError(f"logo bulunamadı: {logo}")
+            ico = os.path.join(folder, safe + ".ico")
+            shutil.copyfile(logo, ico)
+
+        # başlatıcı (.cmd)
+        run_file = val("app-run")
+        cmd_path = os.path.join(folder, safe + ".cmd")
+        setpy = os.path.join(BASE_DIR, "set.py")
+        cmd_lines = ["@echo off", f"title {name}", 'cd /d "%~dp0"']
+        if run_file:
+            cmd_lines.append(f'where python >nul 2>&1 && (python "{setpy}" "{run_file}") '
+                             f'|| (py "{setpy}" "{run_file}")')
+        else:
+            cmd_lines.append(f"echo {name} uygulamasi calisiyor")
+        cmd_lines.append("pause")
+        with open(cmd_path, "w", encoding="mbcs") as f:
+            f.write("\r\n".join(cmd_lines) + "\r\n")
+
+        # bilgi dosyası
+        desc = val("app-desc", "") or ""
+        info = {
+            "app-on-name": name,
+            "app-version": val("app-version", ""),
+            "app-author": val("app-author", ""),
+            "app-desc": desc,
+            "app-run": run_file or "",
+        }
+        with open(os.path.join(folder, "app.json"), "w", encoding="utf-8") as f:
+            json.dump(info, f, ensure_ascii=False, indent=2)
+
+        # kısayol: masaüstü veya Başlat menüsü
+        place = (val("app-place", "desktop") or "desktop").lower()
+        if place == "desktop":
+            special = "Desktop"
+        elif place == "start":
+            special = "Programs"
+        else:
+            raise SetError("app-place 'desktop' veya 'start' olmalı")
+
+        ps_path = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+                   f"[Environment]::GetFolderPath('{special}')")
+        got = subprocess.run(["powershell", "-NoProfile", "-Command", ps_path],
+                             capture_output=True)
+        target_dir = got.stdout.decode("utf-8", errors="replace").strip()
+        if not target_dir:
+            raise SetError("kısayol klasörü bulunamadı")
+        os.makedirs(target_dir, exist_ok=True)
+        lnk = os.path.join(target_dir, safe + ".lnk")
+
+        env = dict(os.environ,
+                   SET_LNK=lnk, SET_TARGET=cmd_path, SET_WD=folder,
+                   SET_DESC=desc, SET_ICON=ico)
+        ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:SET_LNK);"
+              "$s.TargetPath=$env:SET_TARGET;"
+              "$s.WorkingDirectory=$env:SET_WD;"
+              "$s.Description=$env:SET_DESC;"
+              "if($env:SET_ICON){$s.IconLocation=$env:SET_ICON};"
+              "$s.Save()")
+        r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                            "-Command", ps], env=env, capture_output=True)
+        if r.returncode != 0:
+            raise SetError("kısayol oluşturulamadı: " +
+                           r.stderr.decode("utf-8", errors="replace").strip())
+
+        print(f"Uygulama oluşturuldu: {name}")
+        print(f"  Klasör : {folder}")
+        print(f"  Kısayol: {lnk}")
+
     # ---- komut çalıştırma ----
     def run_block(self, body):
         for node in body:
@@ -512,6 +703,12 @@ class Interpreter:
             self.load_library(str(node[2]))
         elif kind == "call":
             self.call(node[2], [self.eval(a) for a in node[3]])
+        elif kind == "tp":
+            self.tp[node[2]] = node[3]
+        elif kind == "getstmt":
+            print(self.fetch(node[2]))
+        elif kind == "app":
+            self.make_app(node[2])
         elif kind == "if":
             self.run_block(node[3] if self.eval(node[2]) else node[4])
         elif kind == "while":
@@ -540,10 +737,34 @@ class Interpreter:
 
     def run_source(self, text):
         lines = []
+        in_app = False
         for n, raw in enumerate(text.splitlines(), start=1):
-            toks = tokenize(raw, n)
+            s = raw.strip()
+            if not s or s.startswith("#"):
+                continue
+
+            if in_app:
+                if s == "end":
+                    toks = [("id", "end")]
+                    in_app = False
+                else:
+                    m = PROP_RE.match(s)
+                    if not m:
+                        raise SetError("app ayarı bekleniyordu (ör: app-on-name:Adı)", n)
+                    toks = [("prop", m.group(1)), ("raw", m.group(2))]
+            else:
+                m_tp = TP_RE.match(s)
+                if m_tp:
+                    toks = [("tp", m_tp.group(1)), ("raw", m_tp.group(2))]
+                elif CREATE_APP_RE.match(s):
+                    toks = [("appstart", "create:app")]
+                    in_app = True
+                else:
+                    toks = tokenize(raw, n)
+
             if toks:
                 lines.append((n, toks))
+
         program = parse_program(lines)
         self.run_block(program)
 
