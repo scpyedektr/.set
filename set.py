@@ -1,6 +1,6 @@
 """
-.set dili çalıştırıcısı - sürüm 3.0
-Uygulama oluşturma (create:app), tp tanımları ve get desteği.
+.set dili çalıştırıcısı - sürüm 3.1
+create:app, tp tanımları, get ad get, kütüphane desteği.
 Kullanım: setrun dosya.set
 """
 import os
@@ -18,15 +18,17 @@ import urllib.request
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CACHE_DIR = os.path.join(BASE_DIR, "cache")
 APPS_DIR = os.path.join(BASE_DIR, "apps")
-VERSION = "3.0"
+VERSION = "3.1"
 
-APP_KEYS = {"app-on-name", "app-logo", "app-run", "app-place",
+APP_KEYS = {"app-on-name", "app-run", "app-place",
             "app-version", "app-author", "app-desc"}
 
 TP_RE = re.compile(r"^([A-Za-z_]\w*)\s+tp\s*:\s*(.+?)\s*$")
 CREATE_APP_RE = re.compile(r"^create\s*:\s*app\s*$")
 PROP_RE = re.compile(r"^([A-Za-z][\w-]*)\s*:\s*(.*?)\s*$")
 GET_TEXT_RE = re.compile(r"^get\s+([A-Za-z_]\w*)\s+get$")
+WIN_BAD_CHARS = re.compile(r'[\\/:*?"<>|\r\n\t]')
+NO_WINDOW = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
 
 
 # ================= HATALAR VE KONTROL SİNYALLERİ =================
@@ -208,7 +210,7 @@ class ExprParser:
     def parse_primary(self):
         kind, value = self.peek()
 
-        # get ad get  ->  tp ile tanımlanan kaynağı indirir, yerel yolunu verir
+        # get ad get -> tp ile tanımlanan kaynağı indirir, yerel yolunu verir
         if (kind == "id" and value == "get" and self.pos + 2 < len(self.tokens)
                 and self.tokens[self.pos + 1][0] == "id"
                 and self.tokens[self.pos + 2] == ("id", "get")):
@@ -281,7 +283,7 @@ def expect_end(lines, idx, start, kw):
 
 
 def parse_value(raw):
-    """app ayarı değeri: get ad get, ya da düz metin."""
+    """app ayarı değeri: get ad get ya da düz metin."""
     m = GET_TEXT_RE.match(raw.strip())
     if m:
         return ("getres", m.group(1))
@@ -394,6 +396,19 @@ def parse_statement(lines, idx):
 
 
 # ================= YARDIMCILAR =================
+
+def clean_name(name):
+    """Windows dosya adına uygun hale getirir."""
+    safe = WIN_BAD_CHARS.sub("_", name).strip(" .")
+    if not safe:
+        raise SetError("app-on-name geçersiz: boş ya da sadece özel karakter")
+    return safe[:80]
+
+
+def batch_text(s):
+    """Bir .cmd dosyasında güvenle yazılabilecek metin üretir."""
+    return s.replace("%", "%%").replace('"', "'")
+
 
 def display(v):
     if isinstance(v, bool):
@@ -511,7 +526,7 @@ class Interpreter:
         if src.startswith(("http://", "https://")):
             return self.download(src)
         if os.path.exists(src):
-            return src
+            return os.path.abspath(src)
         raise SetError(f"'{name}' yerel dosya bulunamadı: {src}")
 
     # ---- fonksiyon çağrısı ----
@@ -594,7 +609,7 @@ class Interpreter:
 
     # ---- uygulama oluşturma ----
     def make_app(self, props):
-        def val(key, default=None):
+        def val(key, default=""):
             if key not in props:
                 return default
             node = props[key]
@@ -602,87 +617,84 @@ class Interpreter:
                 return self.fetch(node[1])
             return node[1]
 
-        name = val("app-on-name")
-        safe = re.sub(r'[\\/:*?"<>|]', "_", name).strip() or "app"
+        name = str(val("app-on-name")).strip()
+        if not name:
+            raise SetError("app-on-name boş olamaz")
+        safe = clean_name(name)
+
+        run_file = str(val("app-run")).strip()
+        if run_file:
+            run_file = os.path.abspath(os.path.expanduser(run_file))
+            if not os.path.isfile(run_file):
+                raise SetError(f"app-run dosyası bulunamadı: {run_file}")
+            if '"' in run_file:
+                raise SetError("app-run yolunda tırnak işareti olamaz")
+
+        place = (str(val("app-place", "desktop")).strip().lower()) or "desktop"
+        if place not in ("desktop", "start"):
+            raise SetError("app-place 'desktop' veya 'start' olmalı")
+
+        desc = str(val("app-desc")).strip()
+
         folder = os.path.join(APPS_DIR, safe)
         os.makedirs(folder, exist_ok=True)
 
-        # logo (.ico): bilgisayardan ya da URL'den
-        ico = ""
-        logo = val("app-logo")
-        if logo:
-            if logo.startswith(("http://", "https://")):
-                logo = self.download(logo)
-            if not logo.lower().endswith(".ico"):
-                raise SetError("app-logo bir .ico dosyası olmalı")
-            if not os.path.isfile(logo):
-                raise SetError(f"logo bulunamadı: {logo}")
-            ico = os.path.join(folder, safe + ".ico")
-            shutil.copyfile(logo, ico)
-
-        # başlatıcı (.cmd)
-        run_file = val("app-run")
-        cmd_path = os.path.join(folder, safe + ".cmd")
+        # başlatıcı (.cmd): Türkçe Windows için mbcs kodlaması
         setpy = os.path.join(BASE_DIR, "set.py")
-        cmd_lines = ["@echo off", f"title {name}", 'cd /d "%~dp0"']
+        lines = [
+            "@echo off",
+            f"title {batch_text(name)}",
+            'cd /d "%~dp0"',
+        ]
         if run_file:
-            cmd_lines.append(f'where python >nul 2>&1 && (python "{setpy}" "{run_file}") '
-                             f'|| (py "{setpy}" "{run_file}")')
+            lines.append(f'where python >nul 2>&1 && (python "{setpy}" "{run_file}") '
+                         f'|| (py "{setpy}" "{run_file}")')
         else:
-            cmd_lines.append(f"echo {name} uygulamasi calisiyor")
-        cmd_lines.append("pause")
-        with open(cmd_path, "w", encoding="mbcs") as f:
-            f.write("\r\n".join(cmd_lines) + "\r\n")
+            lines.append(f"echo {batch_text(name)} uygulamasi hazir")
+        lines.append("pause")
+
+        cmd_path = os.path.join(folder, safe + ".cmd")
+        with open(cmd_path, "w", encoding="mbcs", errors="replace") as f:
+            f.write("\r\n".join(lines) + "\r\n")
 
         # bilgi dosyası
-        desc = val("app-desc", "") or ""
         info = {
             "app-on-name": name,
-            "app-version": val("app-version", ""),
-            "app-author": val("app-author", ""),
+            "app-version": str(val("app-version")),
+            "app-author": str(val("app-author")),
             "app-desc": desc,
-            "app-run": run_file or "",
+            "app-run": run_file,
+            "app-place": place,
         }
         with open(os.path.join(folder, "app.json"), "w", encoding="utf-8") as f:
             json.dump(info, f, ensure_ascii=False, indent=2)
 
-        # kısayol: masaüstü veya Başlat menüsü
-        place = (val("app-place", "desktop") or "desktop").lower()
-        if place == "desktop":
-            special = "Desktop"
-        elif place == "start":
-            special = "Programs"
-        else:
-            raise SetError("app-place 'desktop' veya 'start' olmalı")
-
-        ps_path = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
-                   f"[Environment]::GetFolderPath('{special}')")
-        got = subprocess.run(["powershell", "-NoProfile", "-Command", ps_path],
-                             capture_output=True)
-        target_dir = got.stdout.decode("utf-8", errors="replace").strip()
-        if not target_dir:
-            raise SetError("kısayol klasörü bulunamadı")
-        os.makedirs(target_dir, exist_ok=True)
-        lnk = os.path.join(target_dir, safe + ".lnk")
-
+        # kısayol: PowerShell klasörü bulup oluşturur (kodlama sorunu olmaz)
         env = dict(os.environ,
-                   SET_LNK=lnk, SET_TARGET=cmd_path, SET_WD=folder,
-                   SET_DESC=desc, SET_ICON=ico)
-        ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:SET_LNK);"
+                   SET_PLACE="Desktop" if place == "desktop" else "Programs",
+                   SET_NAME=safe + ".lnk",
+                   SET_TARGET=cmd_path,
+                   SET_WD=folder,
+                   SET_DESC=desc)
+        ps = ("$d=[Environment]::GetFolderPath($env:SET_PLACE);"
+              "if(-not $d){exit 2};"
+              "$s=(New-Object -ComObject WScript.Shell)"
+              ".CreateShortcut((Join-Path $d $env:SET_NAME));"
               "$s.TargetPath=$env:SET_TARGET;"
               "$s.WorkingDirectory=$env:SET_WD;"
               "$s.Description=$env:SET_DESC;"
-              "if($env:SET_ICON){$s.IconLocation=$env:SET_ICON};"
-              "$s.Save()")
+              "$s.Save();"
+              "if(-not (Test-Path (Join-Path $d $env:SET_NAME))){exit 3}")
         r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                            "-Command", ps], env=env, capture_output=True)
+                            "-Command", ps],
+                           env=env, capture_output=True, **NO_WINDOW)
         if r.returncode != 0:
-            raise SetError("kısayol oluşturulamadı: " +
-                           r.stderr.decode("utf-8", errors="replace").strip())
+            err = r.stderr.decode("mbcs", errors="replace").strip()
+            raise SetError(f"kısayol oluşturulamadı (kod {r.returncode}) {err}")
 
         print(f"Uygulama oluşturuldu: {name}")
         print(f"  Klasör : {folder}")
-        print(f"  Kısayol: {lnk}")
+        print(f"  Kısayol: {'Masaüstü' if place == 'desktop' else 'Başlat menüsü'}")
 
     # ---- komut çalıştırma ----
     def run_block(self, body):
@@ -745,25 +757,28 @@ class Interpreter:
 
             if in_app:
                 if s == "end":
-                    toks = [("id", "end")]
+                    lines.append((n, [("id", "end")]))
                     in_app = False
                 else:
                     m = PROP_RE.match(s)
                     if not m:
                         raise SetError("app ayarı bekleniyordu (ör: app-on-name:Adı)", n)
-                    toks = [("prop", m.group(1)), ("raw", m.group(2))]
-            else:
-                m_tp = TP_RE.match(s)
-                if m_tp:
-                    toks = [("tp", m_tp.group(1)), ("raw", m_tp.group(2))]
-                elif CREATE_APP_RE.match(s):
-                    toks = [("appstart", "create:app")]
-                    in_app = True
-                else:
-                    toks = tokenize(raw, n)
+                    lines.append((n, [("prop", m.group(1)), ("raw", m.group(2))]))
+                continue
 
-            if toks:
-                lines.append((n, toks))
+            m_tp = TP_RE.match(s)
+            if m_tp:
+                lines.append((n, [("tp", m_tp.group(1)), ("raw", m_tp.group(2))]))
+            elif CREATE_APP_RE.match(s):
+                lines.append((n, [("appstart", "create:app")]))
+                in_app = True
+            else:
+                toks = tokenize(raw, n)
+                if toks:
+                    lines.append((n, toks))
+
+        if in_app:
+            raise SetError("'create:app' bloğu için 'end' eksik", len(text.splitlines()))
 
         program = parse_program(lines)
         self.run_block(program)
